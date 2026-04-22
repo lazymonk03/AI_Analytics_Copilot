@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -26,26 +25,45 @@ st.caption("Enterprise Decision Intelligence Platform")
 # ---------------- HELPERS ----------------
 def detect_schema(df):
     date_cols, num_cols = [], []
+
     for col in df.columns:
-        parsed = pd.to_datetime(df[col], errors="coerce", infer_datetime_format=True)
-        if parsed.notna().sum() > len(df) * 0.3:
-            date_cols.append(col)
-        cleaned = df[col].astype(str).str.replace(",", "", regex=False)
-        numeric = pd.to_numeric(cleaned, errors="coerce")
-        if numeric.notna().sum() > len(df) * 0.3:
-            num_cols.append(col)
+        try:
+            series = df[col]
+
+            # Already datetime
+            if pd.api.types.is_datetime64_any_dtype(series):
+                date_cols.append(col)
+                continue
+
+            # Try numeric safely
+            cleaned = series.astype(str).str.replace(",", "", regex=False)
+            numeric = pd.to_numeric(cleaned, errors="coerce")
+            if numeric.notna().sum() > len(df) * 0.5:
+                num_cols.append(col)
+
+            # Try datetime safely (FIXED)
+            parsed = pd.to_datetime(series, errors="coerce")
+            if parsed.notna().sum() > len(df) * 0.5:
+                date_cols.append(col)
+
+        except Exception:
+            continue
+
     return list(set(date_cols)), list(set(num_cols))
 
+
 def ensure_datetime(series):
-    s = pd.to_datetime(series, errors="coerce", infer_datetime_format=True)
+    s = pd.to_datetime(series, errors="coerce")
+
     if s.notna().sum() < 2:
         raise ValueError("Not enough valid datetime points to model a trend.")
+
     return s
+
 
 def robust_forecast(series):
     y = series.values.astype("float64")
 
-    # Guard: too few points
     if len(y) < 3:
         base = float(np.nanmean(y))
         sigma = float(np.nanstd(y)) if len(y) > 1 else 0.0
@@ -66,6 +84,7 @@ def robust_forecast(series):
 
     return base, base - 1.96 * sigma, base + 1.96 * sigma
 
+
 def insights(last, base, best, worst):
     return [
         f"Latest period closed at {int(last):,}, forming the planning baseline.",
@@ -76,6 +95,7 @@ def insights(last, base, best, worst):
         "Management actions should prioritize downside protection and volatility reduction."
     ]
 
+
 def export_pdf(ins):
     os.makedirs("exports", exist_ok=True)
     path = "exports/executive_summary.pdf"
@@ -84,25 +104,41 @@ def export_pdf(ins):
     doc.build([Paragraph(i, styles["Normal"]) for i in ins])
     return path
 
+
 def save_memory(ins):
     os.makedirs("memory", exist_ok=True)
     path = "memory/insights.json"
-    data = json.load(open(path)) if os.path.exists(path) else []
+
+    if os.path.exists(path):
+        with open(path, "r") as f:
+            data = json.load(f)
+    else:
+        data = []
+
     data.append(ins)
-    json.dump(data, open(path, "w"), indent=2)
+
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
 
 # ---------------- SIDEBAR ----------------
 view = st.sidebar.radio("View", ["Executive", "Analyst"])
 llm_on = st.sidebar.toggle("Enable LLM (Future)", False)
 
 uploaded = st.file_uploader("Upload CSV", type=["csv"])
+
 if not uploaded:
     st.info("Upload a CSV file to begin.")
     st.stop()
 
+# Read safely
 df = pd.read_csv(uploaded)
 
+# Clean column names
+df.columns = df.columns.astype(str)
+
 date_cols, num_cols = detect_schema(df)
+
 st.expander("Detected schema").write({
     "date_candidates": date_cols,
     "numeric_candidates": num_cols
@@ -111,27 +147,28 @@ st.expander("Detected schema").write({
 date_col = st.selectbox("Date column", date_cols if date_cols else df.columns)
 metric = st.selectbox("Metric column", num_cols if num_cols else df.columns)
 
+# Convert date safely
 try:
     df[date_col] = ensure_datetime(df[date_col])
 except Exception as e:
     st.error(str(e))
     st.stop()
 
-df[metric] = (
-    df[metric]
-    .astype(str)
-    .str.replace(",", "", regex=False)
-)
+# Clean numeric safely
+df[metric] = df[metric].astype(str).str.replace(",", "", regex=False)
 df[metric] = pd.to_numeric(df[metric], errors="coerce")
 
 df = df.dropna(subset=[date_col, metric])
+
 if df.empty:
     st.error("No valid rows remain after cleaning.")
     st.stop()
 
+# Time aggregation
 df["__period"] = df[date_col].dt.to_period("Q")
 series = df.groupby("__period")[metric].sum().sort_index()
 
+# Forecast
 base, low, high = robust_forecast(series)
 
 up = st.slider("Best case upside (%)", 0.0, 0.5, 0.1)
@@ -156,6 +193,7 @@ if view == "Executive":
     ax.scatter(len(series), base, label="Forecast")
     ax.fill_between([len(series)], [low], [high], alpha=0.3)
     ax.legend()
+
     st.pyplot(fig)
 
     st.markdown("### Executive Insights")
@@ -178,5 +216,6 @@ else:
 **ANALYZE** – Robust least-squares trend with uncertainty.  
 **ACT** – Scenario ranges guide planning and escalation.
 """)
+
     for i in ins:
         st.markdown(f"- {i}")
